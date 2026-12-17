@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from strandly.core.config import Config, MentionPollerSettings
@@ -241,16 +241,47 @@ def is_org_member(
 # ---------------------------------------------------------------------------
 # Steps 1–2: poll + filter notifications
 # ---------------------------------------------------------------------------
-def fetch_notifications(token: str) -> list[dict[str, Any]]:
-    """Step 1: unread, participating notifications (mentions surface here) — all pages.
+#: How far back each poll looks for notifications, read or unread. Handled mentions are filtered by
+#: the DynamoDB dispatch record, so re-reading a window is safe; the window also bounds how long a
+#: poller outage can be before mentions are missed.
+NOTIFICATION_LOOKBACK = timedelta(hours=6)
 
-    The notifications API caps ``per_page`` at 50 (lower than the 100 of other list endpoints);
-    a single-page fetch would leave a >50-notification backlog waiting a full extra poll cycle
-    per page. Unread notifications do resurface, so this is latency, not loss — but it's the same
-    single-page pattern that dropped mentions in ``gather_subject``, fixed the same way.
+
+class NotificationsFetchError(RuntimeError):
+    """The notifications API refused or failed: the poll must report an error, not "0 mentions"."""
+
+
+def fetch_notifications(token: str, since: datetime) -> list[dict[str, Any]]:
+    """Step 1: participating notifications updated since ``since``, **read or unread** — all pages.
+
+    Cheetah change: upstream reads only unread notifications and treats GitHub's read state as
+    "handled", so anything that marks a notification read (a person viewing it as the bot, the
+    notification email being opened) silently drops the mention. Here read state is ignored;
+    handled-ness comes from the DynamoDB dispatch record (see ``process_notification``).
+
+    Unlike the other GitHub reads this one is not fail-soft: a refused or failed first page raises
+    :class:`NotificationsFetchError`, so the poll reports an error instead of "nothing to do".
     """
-    url = f"{GITHUB_API}/notifications?all=false&participating=true"
-    return _get_all_pages(url, token, per_page=50)
+    stamp = since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    base = f"{GITHUB_API}/notifications?all=true&participating=true&since={stamp}"
+    items: list[dict[str, Any]] = []
+    for page in range(1, _MAX_PAGES + 1):
+        url = f"{base}&per_page=50&page={page}"
+        try:
+            data = _request("GET", url, token)
+        except (OSError, ValueError) as e:
+            if page == 1:
+                raise NotificationsFetchError(f"notifications fetch failed: {e}") from e
+            logger.warning("github GET failed for %s: %s; using the %d item(s) so far", url, e, len(items))
+            break
+        if not isinstance(data, list):
+            if page == 1:
+                raise NotificationsFetchError(f"notifications fetch returned {type(data).__name__}")
+            break
+        items.extend(data)
+        if len(data) < 50:
+            break
+    return items
 
 
 def mention_notifications(notifications: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -737,10 +768,14 @@ def process_notification(
         mark_read(thread_id, token)
         return "unauthorized"
 
-    # Step 5 (dedup, fail-open): last_read_at primary signal + DynamoDB durable backstop.
-    if is_stale(mention.timestamp, last_read_at) or dedup.already_dispatched(
-        ddb_client, settings.dedup_table, thread_id, mention.timestamp
-    ):
+    # Step 5 (dedup). Cheetah change: the DynamoDB dispatch record alone decides "already handled",
+    # because notifications are now fetched read or unread. GitHub's last_read_at is consulted only
+    # when no dedup table is configured (the old behavior).
+    if settings.dedup_table:
+        handled = dedup.already_dispatched(ddb_client, settings.dedup_table, thread_id, mention.timestamp)
+    else:
+        handled = is_stale(mention.timestamp, last_read_at)
+    if handled:
         _log("stale", authorized=True)
         mark_read(thread_id, token)
         return "stale"
@@ -897,7 +932,13 @@ def poll_once(config: Config | None = None, *, now: datetime | None = None) -> d
     ddb_client = _dynamodb_client(config)
 
     counts: dict[str, int] = {}
-    notifications = mention_notifications(fetch_notifications(token))
+    try:
+        fetched = fetch_notifications(token, now - NOTIFICATION_LOOKBACK)
+    except NotificationsFetchError as e:
+        # No PollSuccess metric: the poll-silent alarm is how a broken token or permission surfaces.
+        logger.error("mention poller: %s", e)
+        return {"status": "error", "error": str(e), "counts": {}}
+    notifications = mention_notifications(fetched)
     logger.info("mention poller: %d mention notification(s) to process", len(notifications))
     for notification in notifications:
         try:

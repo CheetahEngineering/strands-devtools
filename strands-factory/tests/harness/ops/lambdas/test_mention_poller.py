@@ -1301,6 +1301,24 @@ def test_process_backstop_suppresses_when_last_read_at_missing(monkeypatch, wire
     assert wired.dispatched == []
 
 
+def test_process_dispatches_mention_on_already_read_notification(monkeypatch, wired):
+    """Cheetah: GitHub read state doesn't mean "handled". A person viewing the notification as the
+    bot (or opening its email) marks it read; with a dedup table, only the dispatch record decides."""
+    monkeypatch.setattr(
+        mentions, "gather_subject", lambda *a, **k: _gather(ts="2026-06-26T08:00:00Z")
+    )
+    client = FakeDynamo()  # no dispatch recorded for this thread
+    outcome = mentions.process_notification(
+        _pr_notification(last_read_at="2026-06-26T10:00:00Z"),  # read AFTER the mention
+        settings=_settings(dedup_table="T"),
+        token="tok",
+        ddb_client=client,
+        now=NOW,
+    )
+    assert outcome == "dispatched"
+    assert client.items["thread-1"]["last_dispatched_ts"]["S"] == "2026-06-26T08:00:00Z"
+
+
 def test_process_records_backstop_on_dispatch(monkeypatch, wired):
     monkeypatch.setattr(
         mentions, "gather_subject", lambda *a, **k: _gather(ts="2026-06-26T11:00:00Z")
@@ -1497,7 +1515,7 @@ def test_poll_once_dispatch_exception_then_success_redispatches(monkeypatch):
     monkeypatch.setattr(
         mentions,
         "fetch_notifications",
-        lambda token: [_pr_notification("thread-1", last_read_at=None)],
+        lambda token, since: [_pr_notification("thread-1", last_read_at=None)],
     )
     monkeypatch.setattr(
         mentions, "gather_subject", lambda *a, **k: _gather(ts="2026-06-26T11:00:00Z")
@@ -1597,7 +1615,7 @@ def test_poll_once_counts_outcomes(monkeypatch):
     monkeypatch.setattr(
         mentions,
         "fetch_notifications",
-        lambda token: [
+        lambda token, since: [
             _pr_notification("t1"),
             {"id": "t2", "reason": "subscribed"},
         ],
@@ -1627,7 +1645,7 @@ def test_poll_once_one_bad_notification_does_not_sink_poll(monkeypatch):
     monkeypatch.setattr(
         mentions,
         "fetch_notifications",
-        lambda token: [_pr_notification("t1"), _pr_notification("t2")],
+        lambda token, since: [_pr_notification("t1"), _pr_notification("t2")],
     )
 
     def boom(*a, **k):
@@ -1643,20 +1661,31 @@ def test_poll_once_one_bad_notification_does_not_sink_poll(monkeypatch):
 # HTTP plumbing: fetch_notifications + mark_read at the _request seam
 # ---------------------------------------------------------------------------
 def test_fetch_notifications_parses_list(monkeypatch):
-    monkeypatch.setattr(
-        mentions, "_request", lambda m, u, t, **k: [{"id": "1", "reason": "mention"}]
-    )
-    assert mentions.fetch_notifications("tok") == [{"id": "1", "reason": "mention"}]
+    urls = []
+
+    def fake(m, u, t, **k):
+        urls.append(u)
+        return [{"id": "1", "reason": "mention"}]
+
+    monkeypatch.setattr(mentions, "_request", fake)
+    since = datetime(2026, 6, 26, 6, 0, tzinfo=timezone.utc)
+    assert mentions.fetch_notifications("tok", since) == [{"id": "1", "reason": "mention"}]
+    # Cheetah: read AND unread notifications in the window, not just unread ones.
+    assert "all=true" in urls[0] and "participating=true" in urls[0]
+    assert "since=2026-06-26T06:00:00Z" in urls[0]
 
 
-def test_fetch_notifications_fail_soft_on_error(monkeypatch):
+def test_fetch_notifications_raises_when_refused(monkeypatch):
+    """Cheetah: a refused fetch (e.g. 403 for a token without notifications access) is an error,
+    not "no mentions" — the poll must not look healthy while it can't see anything."""
     import urllib.error
 
     def boom(*a, **k):
-        raise urllib.error.URLError("down")
+        raise urllib.error.HTTPError("https://api.github.com/notifications", 403, "Forbidden", None, None)
 
     monkeypatch.setattr(mentions, "_request", boom)
-    assert mentions.fetch_notifications("tok") == []
+    with pytest.raises(mentions.NotificationsFetchError):
+        mentions.fetch_notifications("tok", NOW)
 
 
 def test_mark_read_calls_patch(monkeypatch):
@@ -1684,6 +1713,29 @@ def test_lambda_handler_returns_summary(monkeypatch):
     assert mentions.lambda_handler({}, None)["status"] == "disabled"
 
 
+def test_poll_once_reports_error_and_no_success_metric_when_fetch_refused(monkeypatch):
+    """Cheetah: a refused notifications fetch returns status "error" and emits no PollSuccess, so
+    the poll-silent alarm fires instead of every poll reporting ok with 0 mentions."""
+    emitted = []
+    monkeypatch.setattr(mentions, "_emit_poll_metrics", lambda summary: emitted.append(summary))
+
+    def refused(token, since):
+        raise mentions.NotificationsFetchError("notifications fetch failed: HTTP Error 403: Forbidden")
+
+    monkeypatch.setattr(mentions, "fetch_notifications", refused)
+    monkeypatch.setattr(mentions, "_dynamodb_client", lambda config: None)
+    cfg = Config(
+        values={
+            "STRANDLY_GITHUB_TOKEN": "tok",
+            "STRANDLY_RUNTIME_ARN": "arn:aws:bedrock-agentcore:us-west-2:111111111111:runtime/x",
+            "STRANDLY_MENTION_HANDLE": "strands-agent",
+        }
+    )
+    summary = mentions.poll_once(cfg, now=NOW)
+    assert summary["status"] == "error" and "403" in summary["error"]
+    assert emitted == []
+
+
 def test_poll_once_emits_poll_metrics(monkeypatch, capsys):
     """A completed poll emits PollSuccess (+ the dispatched/processed counts) as one EMF line."""
     import json as _json
@@ -1701,7 +1753,7 @@ def test_poll_once_emits_poll_metrics(monkeypatch, capsys):
             "AWS_REGION": "us-west-2",
         }
     )
-    monkeypatch.setattr(mentions, "fetch_notifications", lambda token: [_pr_notification("t1")])
+    monkeypatch.setattr(mentions, "fetch_notifications", lambda token, since: [_pr_notification("t1")])
     monkeypatch.setattr(mentions, "_dynamodb_client", lambda config: _PeopleDdb())
     monkeypatch.setattr(mentions, "gather_subject", lambda *a, **k: _gather())
     monkeypatch.setattr(mentions, "dispatch", lambda *a, **k: {"status": "accepted"})
@@ -2135,7 +2187,7 @@ def test_fetch_notifications_paginates_at_api_max_50(monkeypatch):
     fake, calls = _paged_seam({"/notifications": {1: page1, 2: page2}})
     monkeypatch.setattr(mentions, "_request", fake)
 
-    notifs = mentions.fetch_notifications("tok")
+    notifs = mentions.fetch_notifications("tok", NOW)
 
     assert len(notifs) == 51
     assert all("per_page=50" in c for c in calls)
@@ -2269,7 +2321,7 @@ def test_poll_once_ignores_the_legacy_mention_allow_list(monkeypatch):
         }
     )
     authors = iter(("eve", "example-maintainer", "carol"))
-    monkeypatch.setattr(mentions, "fetch_notifications", lambda token: [_pr_notification(t) for t in ("t1", "t2", "t3")])
+    monkeypatch.setattr(mentions, "fetch_notifications", lambda token, since: [_pr_notification(t) for t in ("t1", "t2", "t3")])
     monkeypatch.setattr(mentions, "_dynamodb_client", lambda config: _PeopleDdb())
     monkeypatch.setattr(mentions, "_membership_request", lambda org, login, token: 204 if login == "carol" else 404)
     monkeypatch.setattr(mentions, "gather_subject", lambda *a, **k: _gather(author=next(authors)))
