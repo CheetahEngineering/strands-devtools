@@ -1,9 +1,10 @@
 """RuntimeIamStack: the data-plane policy for the agent runtime's execution role.
 
 Imports the role by name (``-c exec_role_name``) and attaches one inline policy: the session store,
-the Memory data plane, AgentCore web search, the run ledger, the sandbox session TTL, scheduled jobs
-and watches, and the sandbox runtime. The sandbox grant names only the sandbox runtime's ARN, so the agent cannot invoke
-or stop itself or any other runtime. Synthesized only when ``-c exec_role_name`` is given, after
+the Memory data plane, a read of the PR review memory (``-c with_pr_review_memory``), AgentCore web
+search, the run ledger, the sandbox session TTL, scheduled jobs and watches, and the sandbox
+runtime. The sandbox grant names only the sandbox runtime's ARN, so the agent cannot invoke or stop
+itself or any other runtime. Synthesized only when ``-c exec_role_name`` is given, after
 AgentRuntimeStack.
 """
 
@@ -21,10 +22,12 @@ from .common import (
     SESSION_TITLE_KEY_PREFIX,
     Naming,
     memory_arn,
+    pr_review_memory_arn,
     sandbox_ttl_statements,
     schedules_statements,
     session_store_statements,
     session_upload_statements,
+    transcription_statements,
 )
 
 
@@ -42,6 +45,7 @@ class RuntimeIamStack(Stack):
         work_product_table: str | None = None,
         config_secret_arn: str | None = None,
         session_bucket: str | None = None,
+        with_pr_review_memory: bool = False,
         **kwargs: object,
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
@@ -73,6 +77,16 @@ class RuntimeIamStack(Stack):
                 resources=[f"arn:aws:bedrock-agentcore:{self.region}:aws:tool/web-search.v1"],
             ),
         ]
+        if with_pr_review_memory:
+            # The PR review memory (read through `search_memory`): retrieve only. Its records are written
+            # by pr-review-extractor's operator, and the agent writes no events to it.
+            statements.append(
+                iam.PolicyStatement(
+                    sid="PrReviewMemoryRead",
+                    actions=["bedrock-agentcore:RetrieveMemoryRecords"],
+                    resources=[pr_review_memory_arn(self.region, self.account, naming)],
+                )
+            )
         if sandbox_runtime_arn:
             # The agent drives its sandbox: one no-op invoke to provision the session, then shell
             # commands, and (rarely) an explicit stop. Scoped to the sandbox runtime's ARN — plus its
@@ -144,6 +158,8 @@ class RuntimeIamStack(Stack):
             statements.extend(session_upload_statements(
                     session_bucket, naming, self.region, self.account, write=False
                 ))
+            # Audio attachments the model cannot hear: Amazon Transcribe jobs over those uploads.
+            statements.extend(transcription_statements(session_bucket, naming, self.region, self.account))
         if config_secret_arn:
             # Let the runtime read the config secret at startup (Config.load with STRANDLY_SECRETS_ARN)
             # so rotating the GitHub token / backend ids is a secret update — no runtime redeploy. The

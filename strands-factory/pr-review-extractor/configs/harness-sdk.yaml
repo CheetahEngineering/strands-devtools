@@ -1,0 +1,55 @@
+# Config for extracting historical PR review knowledge from strands-agents/harness-SDK
+repo: strands-agents/harness-SDK
+
+scrape:
+  # Window on merge/close time: ISO date or a duration back from now (7d, 36h, 2w); --since overrides.
+  # null scrapes all historical MERGED/CLOSED PRs.
+  since: null
+
+trust:
+  # Discrete buckets: senior (1.00) / high_volume (0.78) / team (0.65). Team = OWNER / MEMBER /
+  # COLLABORATOR or team_engineers; all-time commits pick high_volume (>= 40) or team (>= 3), never
+  # the scrape window. senior_team members are fetched at scrape time (token needs read:org); the
+  # pr-review-refresh workflow drops it and passes seniors and team from the people table instead.
+  senior_team: strands-agents/senior-contributors
+  # Logins containing "agent" (e.g. strandly-the-agent) are excluded as bots by default.
+  exclude_users: []
+  extra_bot_patterns:
+    - "^strands-.*bot$"
+
+decider:
+  # Strands Decider v2 on SageMaker. Pass --decider-endpoint <name> to reuse a running endpoint;
+  # otherwise an ephemeral one is deployed and deleted after the run. --no-decider = heuristics only.
+  enabled: true
+  region: us-east-1
+
+# The shared PR review memory every repository ingests into, under its own namespaces.
+memory: memory.yaml
+
+ingestion:
+  domain_context: >
+    Pull request code reviews for strands-agents/harness-SDK covering SDK API ergonomics,
+    agent/tool lifecycle invariants, async/streaming correctness, error handling, typing,
+    backwards compatibility, and test rigor.
+  # Deterministic `module` key: strip these layout roots, then take the first directory.
+  # Python + TS trees and the mid-history src/ -> strands-py/ move map to one package name.
+  module_path_roots:
+    - "strands-py/src/strands/"
+    - "strands-py/tests/strands/"
+    - "strands-py/tests_integ/"
+    - "strands-py/tests/"
+    - "src/strands/"
+    - "tests/strands/"
+    - "tests_integ/"
+    - "tests/"
+    - "strands-ts/src/"
+    - "strands-ts/test/"
+    - "strands-ts/tests/"
+    - "harness-py/src/"
+    - "site/src/content/docs/"
+    - "site/src/"
+  priority_labels:
+    api-bar-raiser:
+      - "api/needs-review"
+      - "api/review-complete"
+      - "breaking change"

@@ -44,9 +44,16 @@ SANDBOX_TTL_ROLE_ARN = "STRANDLY_SANDBOX_TTL_ROLE_ARN"
 # The AgentCore Memory: transcript events + long-term records (memory/transcript.py,
 # memory/long_term.py).
 MEMORY_ID = "AGENTCORE_MEMORY_ID"
+# The shared PR review memory pr-review-extractor fills (``-c with_pr_review_memory``): review rules
+# per repository, read through ``search_memory`` (memory/long_term.py). Optional.
+PR_REVIEW_MEMORY_ID = "STRANDLY_PR_REVIEW_MEMORY_ID"
 # The per-env S3 bucket holding the short-term session store (memory/session_store.py): snapshots
 # and the context-manager stash. Unset ⇒ local files.
 SESSION_BUCKET = "STRANDLY_SESSION_BUCKET"
+# Amazon Transcribe for audio attachments a model cannot hear (plugins/audio.py): the deployment's
+# job-name prefix, and optional comma-separated language codes. No prefix ⇒ no transcription.
+TRANSCRIBE_JOB_PREFIX = "STRANDLY_TRANSCRIBE_JOB_PREFIX"
+TRANSCRIBE_LANGUAGES = "STRANDLY_TRANSCRIBE_LANGUAGES"
 # Owner write allow-list for the `use_github` tool (comma-separated owners). When set and
 # empty (or absent) denies writes. Installation defaults are explicit profile inputs.
 ALLOWED_OWNERS = "STRANDLY_ALLOWED_OWNERS"
@@ -408,6 +415,11 @@ class Config:
         return self.get(MEMORY_ID)
 
     @property
+    def pr_review_memory_id(self) -> str | None:
+        """The PR review memory id (``STRANDLY_PR_REVIEW_MEMORY_ID``): its review-rule stores."""
+        return self.get(PR_REVIEW_MEMORY_ID)
+
+    @property
     def model(self) -> str:
         """The top agent's model string (``STRANDLY_MODEL``, else the harness default model)."""
         raw = self.get(MODEL)
@@ -429,6 +441,16 @@ class Config:
     def session_bucket(self) -> str | None:
         """The session-store bucket (``STRANDLY_SESSION_BUCKET``), or ``None`` for local files."""
         return self.get(SESSION_BUCKET)
+
+    @property
+    def transcribe_job_prefix(self) -> str | None:
+        """Amazon Transcribe job names are ``<this>-<uploadId>`` (``STRANDLY_TRANSCRIBE_JOB_PREFIX``)."""
+        return self.get(TRANSCRIBE_JOB_PREFIX)
+
+    @property
+    def transcribe_languages(self) -> list[str]:
+        """``STRANDLY_TRANSCRIBE_LANGUAGES``: one fixes the language, several limit identification."""
+        return [code.strip() for code in (self.get(TRANSCRIBE_LANGUAGES) or "").split(",") if code.strip()]
 
     @property
     def use_long_term_memory(self) -> bool:

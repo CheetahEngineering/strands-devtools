@@ -286,6 +286,17 @@ describe("schedules — mock", () => {
   });
 });
 
+describe("listSessions — cursor pages", () => {
+  it("sends the cursor and maps next_cursor", async () => {
+    let fetch = respond({ sessions: [{ session_id: "s", runs: 1, tokens_total: 0 }], next_cursor: "c2" });
+    await expect(api.listSessions()).resolves.toMatchObject({ nextCursor: "c2" });
+    expect(url(fetch)).toBe("https://portal.test/api/sessions");
+    fetch = respond({ sessions: [] });
+    await expect(api.listSessions("c2")).resolves.toEqual({ sessions: [], nextCursor: null });
+    expect(url(fetch)).toBe("https://portal.test/api/sessions?cursor=c2");
+  });
+});
+
 describe("session titles", () => {
   it("loadSession surfaces the title", async () => {
     respond({ session_id: "s", runs: 1, messages: [], next_cursor: null, title: "Release prep" });
@@ -310,14 +321,14 @@ describe("session titles", () => {
 
   it("the mock stores, lists, clears and bounds titles like the route", async () => {
     const mock = new MockApi();
-    const [first] = await mock.listSessions();
+    const [first] = (await mock.listSessions()).sessions;
     expect(first.title).toBeNull();
     await expect(mock.renameSession(first.session_id, "  Named\n session ")).resolves.toBe("Named session");
-    expect((await mock.listSessions())[0].title).toBe("Named session");
+    expect((await mock.listSessions()).sessions[0].title).toBe("Named session");
     expect((await mock.loadSession(first.session_id, { limit: 1 })).title).toBe("Named session");
     await expect(mock.renameSession(first.session_id, "x".repeat(81))).rejects.toBeInstanceOf(ApiError);
     await expect(mock.renameSession(first.session_id, "")).resolves.toBeNull();
-    expect((await mock.listSessions())[0].title).toBeNull();
+    expect((await mock.listSessions()).sessions[0].title).toBeNull();
   });
 });
 
@@ -358,16 +369,6 @@ describe("chat attachments", () => {
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ session_id: "s", name: "a.txt", size: 3, contentType: "text/plain" });
   });
 
-  it("starts and polls a transcription by upload and job id", async () => {
-    const fetch = respond({ jobId: "dep-voice-abc", status: "running" });
-    const recording = { uploadId: ticket.uploadId, name: "voice.webm", size: 3, contentType: "audio/webm", source: "voice" as const };
-    await api.startTranscription("s", recording);
-    expect(url(fetch)).toBe("https://portal.test/api/chat/transcribe");
-    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ session_id: "s", uploadId: ticket.uploadId, name: "voice.webm" });
-    await api.pollTranscription("s", "dep-voice-abc");
-    expect(String(fetch.mock.calls[1][0])).toBe("https://portal.test/api/chat/transcribe/dep-voice-abc?session_id=s");
-  });
-
   it("sends a message's attachments, and none when it has none", async () => {
     const fetch = respond({ status: "accepted", taskId: "t" });
     const attachment = { uploadId: ticket.uploadId, name: "a.txt", size: 3, contentType: "text/plain" };
@@ -375,6 +376,11 @@ describe("chat attachments", () => {
     await api.startChat("s", "plain");
     expect(JSON.parse(fetch.mock.calls[0][1].body).attachments).toEqual([attachment]);
     expect(JSON.parse(fetch.mock.calls[1][1].body)).not.toHaveProperty("attachments");
+  });
+
+  it("has no transcription calls: the runtime transcribes audio attachments", () => {
+    const names = [...Object.getOwnPropertyNames(LiveApi.prototype), ...Object.getOwnPropertyNames(MockApi.prototype)];
+    expect(names.filter((n) => /transcri/i.test(n))).toEqual([]);
   });
 
   it("form-POSTs the policy fields before the file and reports progress and S3 errors", async () => {

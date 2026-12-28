@@ -36,12 +36,13 @@ from strandly.core.context import RuntimeContext
 from strandly.core.prompt.compose import compose
 from strandly.core.retries import TransientModelRetry
 from strandly.mcp_clients import warn_tool_less_clients
-from strandly.memory.long_term import build_memory_manager
+from strandly.memory.long_term import build_memory_manager, recall_store_names
 from strandly.memory.session import build_session_manager, session_id_for
 from strandly.memory.session_store import build_storage
 from strandly.memory.stash import ReadableStash
 from strandly.memory.transcript import build_transcript_recorder
 from strandly.plugins.attachments import Attachments, session_bucket
+from strandly.plugins.audio import build_transcriber
 from strandly.plugins.caller_context import CallerContext
 from strandly.plugins.environment import SandboxEnvironment
 from strandly.plugins.github_threads.plugin import GitHubContextInjector
@@ -174,7 +175,7 @@ def assemble_agent(
         plugins += [
             SkillGoals(goals=builtin_goals(skill_root)),
             build_goal_loop(),
-            Attachments(sandbox, session_bucket(config)),
+            Attachments(sandbox, bucket := session_bucket(config), build_transcriber(config, bucket)),
         ]
 
     # Only the top agent of a named session persists. Subagents are built with a session-less
@@ -189,7 +190,7 @@ def assemble_agent(
             plugins.append(recorder)
     memory_manager = build_memory_manager(config, ctx)
     if memory_manager is not None:
-        plugins.append(MemoryRecall(memory_manager))
+        plugins.append(MemoryRecall(memory_manager, stores=recall_store_names(ctx)))
 
     # A subagent must not detach work: the parent awaits its result, and a task outliving it would
     # report into a conversation that no longer exists.
