@@ -2,7 +2,9 @@
 
 Routes (behind an API Gateway HTTP API with a Cognito JWT authorizer):
 
-    GET  /api/sessions         recent runs grouped into sessions, newest-first (with a description)
+    GET  /api/sessions[?cursor=]  one page of recent runs grouped into sessions, newest-first (with
+                               a description), plus ``next_cursor`` for the page of older runs
+                               (``null`` at the end). A session can span two pages
     GET  /api/sessions/{id}    one session's transcript — its verbatim AgentCore Memory transcript
                                events, else the session store's snapshot, else the ledger-derived
                                one (prompt + result per turn). Both session routes carry the
@@ -21,23 +23,13 @@ Routes (behind an API Gateway HTTP API with a Cognito JWT authorizer):
                                the running turn ends ``cancelled`` and a new run (a new ``taskId``)
                                answers the new message with the whole conversation in view.
                                ``{"action": "cancel"}`` instead of ``message`` stops the session's
-                               in-flight run.
+                               in-flight run. A message with ``attachments`` may have no text.
     POST /api/chat/uploads     presign one chat attachment: ``{session_id, name, size, contentType}``
                                → ``{uploadId, name, key, url, fields, ...}``. The client POSTs the
                                file to ``url`` with ``fields``, then lists ``{uploadId, name, size,
                                contentType}`` in the chat launch's ``attachments`` (limits in
                                ``strandly.core.uploads``). Verified Cognito users only; 503 without
                                ``STRANDLY_SESSION_BUCKET`` + ``STRANDLY_UPLOAD_KMS_KEY``
-    POST /api/chat/transcribe  start an Amazon Transcribe job over one voice upload: ``{session_id,
-                               uploadId, name}`` → ``{jobId, status}``. Authorized like the upload
-                               route; the object must be in the session's ``uploads/`` prefix and of
-                               an audio type in ``VOICE_MEDIA_FORMATS`` (415 otherwise, 404 when
-                               absent). Repeating it for the same upload returns the same job
-    GET  /api/chat/transcribe/{jobId}?session_id=  poll that job: ``{status: running | done |
-                               failed}``; ``done`` adds ``text`` and ``languageCode``. A job whose
-                               recording is not in that session's uploads is a 404. Both 503 without
-                               ``STRANDLY_TRANSCRIBE_JOB_PREFIX``, ``STRANDLY_SESSION_BUCKET`` and
-                               ``STRANDLY_UPLOAD_KMS_KEY_ARN``
     GET  /api/chat             poll a launched run by ``task_id`` + ``session_id``; an optional
                                ``since`` cursor also returns the run's live events from that
                                sequence on (incremental streaming for the session page).
@@ -111,17 +103,13 @@ from strandly.core.session_ids import (
 from strandly.core.uploads import (
     ATTACHED_NOTE_PREFIX,
     ATTACHMENTS_KEY,
+    ATTACHMENTS_ONLY_MESSAGE,
+    AUDIO_NOTE_PREFIXES,
     MAX_UPLOAD_BYTES,
-    MAX_VOICE_BYTES,
-    TRANSCRIPT_NAME,
     UPLOAD_URL_TTL_SECONDS,
-    VOICE_MEDIA_FORMATS,
     check_attachments,
     content_type_of,
-    is_upload_id,
     sanitize_upload_name,
-    session_upload_prefix,
-    transcript_key,
     upload_key,
 )
 from strandly.ops.people import (
@@ -219,8 +207,16 @@ SESSION_MESSAGES_MAX_LIMIT = 200
 RUNS_DEFAULT_LIMIT = 50
 RUNS_MAX_LIMIT = 100
 _DESCRIPTION_LIMIT = 280  # clip the prompt shown as a session's description in the list view
-_TOOL_INPUT_LIMIT = 600  # clip a tool use's input JSON shown in the transcript
-_TOOL_RESULT_LIMIT = 1_500  # clip a tool result's text shown in the transcript
+# Large enough that typical tool calls arrive whole: the portal's tool views parse this JSON
+# (web-next components/tools), and read it when it is clipped.
+_TOOL_INPUT_LIMIT = 16_000
+_TOOL_RESULT_LIMIT = 16_000
+_CONTEXT_LIMIT = 1_500  # clip a context block (injected, summary, attachment lines)
+# Body budget: the HTTP API envelope re-escapes the body (up to 2x), and a Lambda response caps at 6 MB.
+_RESPONSE_BUDGET = 2_500_000
+# What _fit_response clips the oldest tool blocks back to once a response passes the budget.
+_TOOL_INPUT_FALLBACK_LIMIT = 600
+_TOOL_RESULT_FALLBACK_LIMIT = 1_500
 
 def _memory_session_id(raw: str) -> str:
     """``memory_session_id`` under the ``raw=`` keyword this module's callers use."""
@@ -361,15 +357,23 @@ class LedgerReader:
         self._table = table
 
     def recent(self, limit: int) -> list[dict[str, Any]]:
+        return self.recent_page(limit)[0]
+
+    def recent_page(
+        self, limit: int, start_key: dict[str, str] | None = None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """One newest-first page of runs and the key to continue from (None at the end)."""
         from boto3.dynamodb.conditions import Key
 
+        kwargs: dict[str, Any] = {"ExclusiveStartKey": start_key} if start_key else {}
         resp = self._table.query(
             IndexName=GSI_NAME,
             KeyConditionExpression=Key(GSI_PK_ATTR).eq(GSI_PK_VALUE),
             ScanIndexForward=False,  # newest first (started_at descending)
             Limit=limit,
+            **kwargs,
         )
-        return resp.get("Items", [])
+        return resp.get("Items", []), resp.get("LastEvaluatedKey")
 
     def search(
         self, query: str, limit: int, titles: SessionTitleStore | None, summaries: MemoryReader | None
@@ -448,11 +452,27 @@ class RuntimeInvoker:
             retries={"total_max_attempts": 1 if launch else 2, "mode": "standard"},
         )
 
+    @staticmethod
+    def _drop_trace_header(request: Any, **_: Any) -> None:
+        """``before-send`` handler: drop the Lambda's inherited ``X-Amzn-Trace-Id``.
+
+        botocore copies ``_X_AMZN_TRACE_ID`` onto every request made in a Lambda, and AgentCore
+        joins the run to that trace, so each run should start its own. Mirrors
+        ``strandly.ops.runtime_client.own_trace_per_run`` (this module does not import ``strandly``),
+        which explains why it is ``before-send`` and why dropping a signed request's header is safe.
+        Must return ``None``: a ``before-send`` handler's return value replaces the HTTP response.
+        """
+        request.headers.pop("X-Amzn-Trace-Id", None)
+
     def _make_client(self, *, launch: bool) -> Any:
         import boto3
 
         session = boto3.Session(region_name=self._region) if self._region else boto3.Session()
-        return session.client("bedrock-agentcore", config=self.client_config(launch=launch))
+        client = session.client("bedrock-agentcore", config=self.client_config(launch=launch))
+        client.meta.events.register(
+            "before-send.bedrock-agentcore.InvokeAgentRuntime", self._drop_trace_header
+        )
+        return client
 
     def client(self) -> Any:
         if self._client is None:
@@ -860,8 +880,8 @@ def _tool_result_text(block: dict[str, Any]) -> str:
 
 
 def _context_text(block: dict[str, Any]) -> str:
-    """An ``injected`` or ``summary`` block's text, clipped to :data:`_TOOL_RESULT_LIMIT`."""
-    return _clip(block.get("text"), _TOOL_RESULT_LIMIT) or ""
+    """An ``injected`` or ``summary`` block's text, clipped to :data:`_CONTEXT_LIMIT`."""
+    return _clip(block.get("text"), _CONTEXT_LIMIT) or ""
 
 
 def _tool_use_id(block: dict[str, Any]) -> dict[str, str]:
@@ -879,7 +899,7 @@ def _parse_content(content: Any, role: str = "") -> dict[str, Any]:
     "result", ...}`` — so a transcript renders the message exactly as the model produced it.
     ``text`` (the text blocks joined), ``tools`` and ``tool_results`` are the same content split by
     kind, for flat renderers. Text the agent added to a turn (an SDK ``injected`` block, a
-    ``summary`` of earlier history, or the runtime's attached-files line) is a ``"context"`` block with its ``source``, only in ``blocks``,
+    ``summary`` of earlier history, or the runtime's attached-files and audio lines) is a ``"context"`` block with its ``source``, only in ``blocks``,
     so it never reads as the user's or the model's words. Raises ``TypeError`` for a non-list so
     callers can treat a malformed message uniformly."""
     if not isinstance(content, list):
@@ -891,7 +911,12 @@ def _parse_content(content: Any, role: str = "") -> dict[str, Any]:
         # The runtime's line of attached-file paths on a stored ask (never its first block).
         if (role == "user" and blocks and isinstance(b.get("text"), str)
                 and b["text"].startswith(ATTACHED_NOTE_PREFIX)):
-            blocks.append({"kind": "context", "source": "attachments", "text": _clip(b["text"], _TOOL_RESULT_LIMIT) or ""})
+            blocks.append({"kind": "context", "source": "attachments", "text": _clip(b["text"], _CONTEXT_LIMIT) or ""})
+        # Its lines for audio attachments, and the text it sends for a message of files alone.
+        elif role == "user" and isinstance(b.get("text"), str) and (
+                (blocks and b["text"].startswith(AUDIO_NOTE_PREFIXES)) or b["text"] == ATTACHMENTS_ONLY_MESSAGE):
+            blocks.append({"kind": "context", "source": "audio" if blocks else "attachments",
+                           "text": _clip(b["text"], _CONTEXT_LIMIT) or ""})
         elif "text" in b:
             blocks.append({"kind": "text", "text": str(b["text"] if b["text"] is not None else "")})
         elif isinstance(b.get("injected"), dict):
@@ -944,7 +969,10 @@ def _store_messages(
         except TypeError:
             continue
         text = parsed["text"]
-        if not ((text and text.strip()) or parsed["tools"] or parsed["tool_results"]):
+        # A message of files alone has only the runtime's context lines, and is still the user's.
+        files_only = role == "user" and any(
+            b["kind"] == "context" and b["source"] in ("attachments", "audio") for b in parsed["blocks"])
+        if not ((text and text.strip()) or parsed["tools"] or parsed["tool_results"] or files_only):
             continue
         out.append(
             {
@@ -968,6 +996,54 @@ def _clip(text: Any, limit: int) -> str | None:
         return None
     s = str(text)
     return s if len(s) <= limit else s[: limit - 1] + "…"
+
+
+def _body_json(value: Any) -> str:
+    """The response body as sent: ASCII-only JSON, so its length in chars is its length in bytes."""
+    return json.dumps(value, cls=_DecimalEncoder, ensure_ascii=True)
+
+
+def _json_len(value: Any) -> int:
+    """Bytes ``value`` takes in the response body (see :func:`_body_json`)."""
+    return len(_body_json(value))
+
+
+def _clip_tool_blocks(message: dict[str, Any]) -> None:
+    """Clip ``message``'s tool inputs and results, in place, to the fallback limits."""
+    for b in message.get("blocks") or []:
+        if b.get("kind") == "tool":
+            b["input"] = _clip(b["input"], _TOOL_INPUT_FALLBACK_LIMIT) or ""
+        elif b.get("kind") == "result":
+            b["text"] = _clip(b["text"], _TOOL_RESULT_FALLBACK_LIMIT) or ""
+    for t in message.get("tools") or []:
+        t["input"] = _clip(t["input"], _TOOL_INPUT_FALLBACK_LIMIT) or ""
+    for r in message.get("tool_results") or []:
+        r["text"] = _clip(r["text"], _TOOL_RESULT_FALLBACK_LIMIT) or ""
+
+
+def _fit_response(detail: dict[str, Any]) -> None:
+    """Keep a transcript response under :data:`_RESPONSE_BUDGET` by clipping tool blocks harder.
+
+    While the serialized ``detail`` is over budget, the oldest message's tool blocks are clipped
+    back to the fallback limits, so the newest messages (the ones a reader is looking at) keep
+    their full tool calls. This is best effort: prose is never cut, and tool blocks stop at the
+    fallback limits, so a long enough transcript can stay over budget (as on the old limits).
+    """
+    messages = detail.get("messages") or []
+    sizes = [_json_len(m) for m in messages]
+    # + the `"messages": [...]` key, brackets and the ", " between items and fields.
+    overhead = len('"messages": [], ') + 2 * len(messages)
+    total = _json_len({k: v for k, v in detail.items() if k != "messages"}) + sum(sizes) + overhead
+    clipped = 0
+    for i, message in enumerate(messages):
+        if total <= _RESPONSE_BUDGET:
+            break
+        _clip_tool_blocks(message)
+        new_size = _json_len(message)
+        total += new_size - sizes[i]
+        clipped += new_size != sizes[i]
+    if clipped:
+        logger.info("transcript response over budget: clipped tool blocks in %d messages", clipped)
 
 
 def _sessions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1005,6 +1081,29 @@ def _sessions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if it.get("prompt"):
             s["description"] = _clip(it.get("prompt"), _DESCRIPTION_LIMIT)
     return [sessions[sid] for sid in order]
+
+
+_SESSIONS_CURSOR_KEYS = {"task_id", GSI_PK_ATTR, "started_at"}
+
+
+def _encode_sessions_cursor(last_key: dict[str, Any] | None) -> str | None:
+    if not last_key:
+        return None
+    return base64.urlsafe_b64encode(json.dumps(last_key, sort_keys=True).encode()).decode().rstrip("=")
+
+
+def _decode_sessions_cursor(raw: Any) -> dict[str, str] | None:
+    """The recent GSI's ``LastEvaluatedKey`` back from ``next_cursor``; None when it isn't one."""
+    try:
+        if not isinstance(raw, str) or len(raw) > 1024:
+            raise ValueError
+        key = json.loads(base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4)))
+    except ValueError:
+        return None
+    if (not isinstance(key, dict) or set(key) != _SESSIONS_CURSOR_KEYS
+            or not all(isinstance(v, str) and v for v in key.values()) or key[GSI_PK_ATTR] != GSI_PK_VALUE):
+        return None
+    return key
 
 
 def _session_detail(items: list[dict[str, Any]], session_id: str) -> dict[str, Any]:
@@ -1139,6 +1238,7 @@ def _paginated_session_detail(
         {k: v for k, v in turn.items() if k not in ("prompt", "result", "error")}
         for turn in detail["turns"]
     ]
+    _fit_response(detail)
     return 200, detail
 
 
@@ -1382,6 +1482,8 @@ def _chat(event: dict[str, Any], method: str, invoker: RuntimeInvoker | None,
             if not session_id:
                 return 400, {"error": "cancel requires 'session_id'"}
             return 200, invoker.cancel(session_id)
+        if not message and body.get(ATTACHMENTS_KEY):
+            message = ATTACHMENTS_ONLY_MESSAGE
         if not session_id or not message:
             return 400, {"error": "chat requires 'session_id' and 'message'"}
         # Portal role + provenance, forwarded to the runtime for the ledger (see the work-product contract). The
@@ -1526,168 +1628,6 @@ def _upload(event: dict[str, Any], method: str, signer: UploadSigner | None) -> 
                  "key": key, "method": "POST", **post, "expiresIn": UPLOAD_URL_TTL_SECONDS}
 
 
-# A transcript JSON is ~200 bytes per spoken word: a five-minute recording is well under this.
-_TRANSCRIPT_MAX_BYTES = 4 * 1024 * 1024
-_TRANSCRIBE_RUNNING = frozenset({"QUEUED", "IN_PROGRESS"})
-
-
-class Transcriber:
-    """Amazon Transcribe batch jobs over voice uploads in the session bucket.
-
-    The job reads the recording and writes its transcript next to it (:func:`transcript_key`),
-    encrypted with the session key, using this Lambda's own grants. Job names are
-    ``<prefix>-<uploadId>``: unique per upload, and free of user data.
-    """
-
-    def __init__(self, bucket: str, kms_key: str, region: str | None, job_prefix: str,
-                 languages: list[str], *, s3: Any | None = None, transcribe: Any | None = None):
-        self.bucket = bucket
-        self.job_prefix = job_prefix
-        self._kms_key = kms_key
-        self._region = region
-        self._languages = languages
-        self._s3 = s3
-        self._transcribe = transcribe
-
-    def _client(self, service: str) -> Any:
-        import boto3
-
-        return boto3.client(service, region_name=self._region)
-
-    def head(self, key: str) -> dict[str, Any] | None:
-        """``{contentType, size}`` of an object, ``None`` when it does not exist."""
-        self._s3 = self._s3 or self._client("s3")
-        try:
-            head = self._s3.head_object(Bucket=self.bucket, Key=key)
-        except Exception as exc:  # noqa: BLE001 - only a missing object is an answer; the rest re-raise
-            if _aws_code(exc) in ("404", "NoSuchKey", "NotFound"):
-                return None
-            raise
-        return {"contentType": str(head.get("ContentType") or ""), "size": int(head.get("ContentLength") or 0)}
-
-    def start(self, job_name: str, key: str, media_format: str, output_key: str) -> None:
-        """Start the job; one that already exists under this name (a repeated request) is kept."""
-        self._transcribe = self._transcribe or self._client("transcribe")
-        language: dict[str, Any] = {"IdentifyLanguage": True}
-        if len(self._languages) == 1:
-            language = {"LanguageCode": self._languages[0]}
-        elif self._languages:
-            language["LanguageOptions"] = self._languages
-        try:
-            self._transcribe.start_transcription_job(
-                TranscriptionJobName=job_name,
-                Media={"MediaFileUri": f"s3://{self.bucket}/{key}"},
-                MediaFormat=media_format,
-                OutputBucketName=self.bucket,
-                OutputKey=output_key,
-                OutputEncryptionKMSKeyId=self._kms_key,
-                **language,
-            )
-        except Exception as exc:  # noqa: BLE001 - a name conflict means the job exists; the rest re-raise
-            if _aws_code(exc) != "ConflictException":
-                raise
-
-    def job(self, job_name: str) -> dict[str, Any] | None:
-        """The job's description, ``None`` when Transcribe does not know it."""
-        self._transcribe = self._transcribe or self._client("transcribe")
-        try:
-            return dict(self._transcribe.get_transcription_job(TranscriptionJobName=job_name)["TranscriptionJob"])
-        except Exception as exc:  # noqa: BLE001 - an unknown job is an answer; the rest re-raise
-            if _aws_code(exc) in ("BadRequestException", "NotFoundException"):
-                return None
-            raise
-
-    def transcript(self, key: str) -> str:
-        """The transcript text a finished job wrote to ``key``."""
-        self._s3 = self._s3 or self._client("s3")
-        body = self._s3.get_object(Bucket=self.bucket, Key=key)["Body"].read(_TRANSCRIPT_MAX_BYTES + 1)
-        if len(body) > _TRANSCRIPT_MAX_BYTES:
-            raise ValueError("transcript too large")
-        results = json.loads(body).get("results") or {}
-        return " ".join(str(t.get("transcript") or "") for t in results.get("transcripts") or []).strip()
-
-
-def _aws_code(exc: BaseException) -> str:
-    return str((getattr(exc, "response", None) or {}).get("Error", {}).get("Code", ""))
-
-
-def _transcribe(event: dict[str, Any], method: str, job_id: str | None,
-                transcriber: Transcriber | None) -> tuple[int, dict[str, Any]]:
-    """POST /api/chat/transcribe starts a voice upload's job; GET .../{jobId} polls it."""
-    if method != ("POST" if job_id is None else "GET"):
-        return 405, {"error": "method not allowed"}
-    if transcriber is None:
-        return 503, {"error": "voice transcription not configured (STRANDLY_TRANSCRIBE_JOB_PREFIX unset)"}
-    subject, _issuer = _portal_identity(event)
-    if not subject:
-        return 401, {"error": "verified access-token context required"}
-    raw = _parse_body(event) if job_id is None else (event.get("queryStringParameters") or {})
-    try:
-        values = _session_values(raw)
-        session_id = values.get("session_id", "")
-        if not session_id or session_id.startswith("acp-"):
-            raise ValueError("transcription requires the 'session_id' of a portal chat")
-        if job_id is not None:
-            return _transcription_status(transcriber, session_id, job_id)
-        upload_id, name = values.get("uploadId"), values.get("name")
-        if not is_upload_id(upload_id) or not isinstance(name, str) or sanitize_upload_name(name) != name:
-            raise ValueError("transcription requires the upload's 'uploadId' and 'name'")
-        if name == TRANSCRIPT_NAME:
-            raise ValueError(f"a recording named '{TRANSCRIPT_NAME}' would be overwritten by its transcript")
-        key = upload_key(session_id, upload_id, name)
-    except ValueError as exc:
-        return 400, {"error": str(exc)}
-    try:
-        head = transcriber.head(key)
-    except Exception as exc:  # noqa: BLE001 - an AWS error is the route's 502, never a Lambda crash
-        logger.warning("voice upload head failed: key=%s", key, exc_info=True)
-        return 502, {"error": f"the upload could not be read ({_aws_code(exc) or type(exc).__name__})"}
-    if head is None:
-        return 404, {"error": "upload not found (it never finished, or it expired)"}
-    media_format = VOICE_MEDIA_FORMATS.get(head["contentType"].split(";")[0].strip().lower())
-    if media_format is None:
-        return 415, {"error": "not an audio upload Amazon Transcribe accepts", "contentTypes": sorted(VOICE_MEDIA_FORMATS)}
-    if head["size"] > MAX_VOICE_BYTES:
-        return 413, {"error": f"voice messages are limited to {MAX_VOICE_BYTES} bytes", "maxBytes": MAX_VOICE_BYTES}
-    job_name = f"{transcriber.job_prefix}-{upload_id}"
-    try:
-        transcriber.start(job_name, key, media_format, transcript_key(session_id, upload_id))
-    except Exception as exc:  # noqa: BLE001 - as above
-        logger.warning("transcription start failed: job=%s", job_name, exc_info=True)
-        return 502, {"error": f"Amazon Transcribe refused the job ({_aws_code(exc) or type(exc).__name__})"}
-    logger.info("transcription started: sub=%s session_id=%s job=%s", subject, session_id, job_name)
-    return 200, {"jobId": job_name, "status": "running"}
-
-
-def _transcription_status(transcriber: Transcriber, session_id: str, job_id: str) -> tuple[int, dict[str, Any]]:
-    not_found = (404, {"error": "transcription job not found"})
-    prefix = f"{transcriber.job_prefix}-"
-    upload_id = job_id[len(prefix):] if job_id.startswith(prefix) else ""
-    if not is_upload_id(upload_id):
-        return not_found
-    # The job is this session's only when its recording is in this session's uploads.
-    folder = f"s3://{transcriber.bucket}/{session_upload_prefix(session_id)}{upload_id}/"
-    try:
-        job = transcriber.job(job_id)
-    except Exception as exc:  # noqa: BLE001 - as above
-        logger.warning("transcription poll failed: job=%s", job_id, exc_info=True)
-        return 502, {"error": f"Amazon Transcribe did not answer ({_aws_code(exc) or type(exc).__name__})"}
-    if job is None or not str((job.get("Media") or {}).get("MediaFileUri") or "").startswith(folder):
-        return not_found
-    status = job.get("TranscriptionJobStatus")
-    if status in _TRANSCRIBE_RUNNING:
-        return 200, {"jobId": job_id, "status": "running"}
-    if status != "COMPLETED":
-        logger.warning("transcription failed: job=%s reason=%s", job_id, job.get("FailureReason"))
-        return 200, {"jobId": job_id, "status": "failed", "error": "Amazon Transcribe could not transcribe the recording"}
-    try:
-        text = transcriber.transcript(transcript_key(session_id, upload_id))
-    except Exception:  # noqa: BLE001 - reported as a failed transcription, never a 500
-        logger.warning("transcript read failed: job=%s", job_id, exc_info=True)
-        return 200, {"jobId": job_id, "status": "failed", "error": "the transcript could not be read"}
-    return 200, {"jobId": job_id, "status": "done", "text": text, "languageCode": job.get("LanguageCode")}
-
-
 def _work_products(
     event: dict[str, Any], method: str, reader: WorkProductReader | None
 ) -> tuple[int, dict[str, Any]]:
@@ -1729,7 +1669,6 @@ def route(
     titles: SessionTitleStore | None = None,
     people: PeopleDirectory | None = None,
     uploads: UploadSigner | None = None,
-    transcriber: Transcriber | None = None,
     summaries: MemoryReader | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Pure router: (status_code, body) for an HTTP API v2 event. No AWS unless a reader is used."""
@@ -1752,9 +1691,6 @@ def route(
     if segments == ["api", "chat", "uploads"]:
         return _upload(event, method, uploads)
 
-    if segments[:3] == ["api", "chat", "transcribe"] and len(segments) <= 4:
-        return _transcribe(event, method, segments[3] if len(segments) == 4 else None, transcriber)
-
     if segments == ["api", "workproducts"]:
         return _work_products(event, method, work_products)
 
@@ -1773,11 +1709,16 @@ def route(
         return _search(event, reader, titles, summaries)
 
     if is_sessions:
-        sessions = _sessions(reader.recent(SESSIONS_WINDOW))
+        raw_cursor = (event.get("queryStringParameters") or {}).get("cursor")
+        start_key = _decode_sessions_cursor(raw_cursor) if raw_cursor else None
+        if raw_cursor and start_key is None:
+            return 400, {"error": "invalid cursor"}
+        items, last_key = reader.recent_page(SESSIONS_WINDOW, start_key)
+        sessions = _sessions(items)
         known = _read_titles(titles, [s["session_id"] for s in sessions])
         for s in sessions:
             s["title"] = known.get(s["session_id"])
-        return 200, {"sessions": sessions}
+        return 200, {"sessions": sessions, "next_cursor": _encode_sessions_cursor(last_key)}
 
     sid = _canonical_session_id((event.get("pathParameters") or {}).get("id"))
     if not sid:
@@ -1809,6 +1750,7 @@ def route(
             detail["source"] = "memory"
     if detail["runs"] or detail.get("messages"):
         detail["title"] = _read_title(titles, sid)
+        _fit_response(detail)
         return 200, detail
     return 404, {"error": "session not found", "session_id": sid}
 
@@ -1996,22 +1938,6 @@ def _build_upload_signer() -> UploadSigner | None:
     return UploadSigner(bucket, kms_key, os.environ.get("AWS_REGION"))
 
 
-def _build_transcriber() -> Transcriber | None:
-    """Voice transcription when its job prefix and the upload configuration are wired, else ``None``.
-
-    ``STRANDLY_VOICE_LANGUAGES``: one language code fixes the language; several limit language
-    identification to them; unset identifies any language Transcribe supports.
-    """
-    prefix = os.environ.get("STRANDLY_TRANSCRIBE_JOB_PREFIX")
-    bucket = os.environ.get("STRANDLY_SESSION_BUCKET")
-    # The key ARN, not the alias ARN the presign uses: Transcribe documents only the key-ARN form.
-    kms_key = os.environ.get("STRANDLY_UPLOAD_KMS_KEY_ARN")
-    if not prefix or not bucket or not kms_key:
-        return None
-    languages = [code.strip() for code in os.environ.get("STRANDLY_VOICE_LANGUAGES", "").split(",") if code.strip()]
-    return Transcriber(bucket, kms_key, os.environ.get("AWS_REGION"), prefix, languages)
-
-
 def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]:
     """AWS Lambda entrypoint: route, then serialize to an HTTP API v2 proxy response."""
     try:
@@ -2024,7 +1950,6 @@ def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]
             _build_title_store(),
             _build_people(),
             _build_upload_signer(),
-            _build_transcriber(),
             _build_memory_reader(),
         )
     finally:
@@ -2035,5 +1960,5 @@ def lambda_handler(event: dict[str, Any], context: Any = None) -> dict[str, Any]
             "content-type": "application/json",
             "cache-control": "no-store",
         },
-        "body": json.dumps(body, cls=_DecimalEncoder),
+        "body": _body_json(body),  # the same encoding _fit_response measures
     }

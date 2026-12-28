@@ -83,6 +83,34 @@ Feature modules own their GitHub queries (`features/<area>/data.ts` on `client.g
   once with its reasons as chips.
 - **Writes are the user's own words/decisions** (comment, review, assign, label, close) under the
   user's token. The portal never posts AI content with the user's token.
+- **Voice messages are attachments.** The composer's record button attaches the recording
+  (≤ 5 min) like any file, and a message may carry only attachments. The agent hears it if its
+  model accepts audio; otherwise the runtime gives it an Amazon Transcribe transcript.
+
+## Tool views
+
+A tool call in the chat is a one-line row (`name · preview · ✓`) that expands into its detail. By
+default the preview is the input JSON as `key: value` pairs and the detail is the raw input and
+result. A tool with a **view** in `src/components/tools/registry.ts` gets its own preview and detail
+instead: `shell` shows the directory of a leading `cd … &&` and the command as highlighted shell
+with real newlines, plus the decoded output and exit code; `read` shows the file with its real line
+numbers and colors; `edit` shows `old_str` → `new_str` as a diff; `write` shows the file written.
+
+To add a view for a tool:
+
+1. In `src/components/tools/<tool>.ts`, write `parse(input)` → the call's shape, and `preview(call)`
+   → the collapsed line. Pure functions; test them in `tools.test.ts`. `parse` returns null for
+   input it can't read (still streaming, another shape, over `TOOL_PARSE_MAX`), and the row keeps the
+   generic view, so a view never renders something it doesn't understand.
+   **Real input can be clipped**: the server cuts very long tool inputs and results, and cuts older
+   ones harder in a large transcript (see the limits table), so a call can arrive as cut-off JSON
+   ending in `…`. Parse with
+   `parseToolObject`, which reads it and names the cut field, show a clipped field as far as it got
+   with a note, and test with clipped input (`serverClip` in `tools.test.ts`), not only whole JSON.
+2. In `views.tsx`, write the `Detail` component (`{ call, result? }`). Use the shared pieces there:
+   `PathRow`, `CodeLines` (syntax colors, line numbers, +/- marks) and `ResultBlock`.
+3. Register it in `TOOL_VIEWS`: `my_tool: defineToolView({ parse, preview, Detail })`.
+4. Add a call to the bulky mock run in `src/api/mock.ts` (`BULKY_TURN`) so `npm run dev` shows it.
 
 ## Strandly context (`invocationContext.userContext`)
 
@@ -106,11 +134,12 @@ an unbounded set; every list is a fixed page or a window of what was fetched.
 | PR detail | `comments(last: 50)` + `reviews(last: 50)` (each `totalCount` + `pageInfo`); `latestReviews(first: 20)`, `reviewRequests(first: 10)`, `statusCheckRollup.contexts(first: 100)` | one "Load earlier · N not shown" walks both `before:` cursors (per connection, only while it has one) |
 | PR files | REST `/pulls/:n/files?per_page=100` paged | capped at **300 files** with a "showing first 300" caption; files collapsed by default when > 20 |
 | PR diff syntax colors | — (`features/pulls/highlight.ts`, lowlight `common` grammars already bundled for Markdown) | each side highlighted as one document, then split per line; a side over **200 K chars** or any line over **2 000 chars** stays plain; computed once per patch (`useMemo`), only for expanded files |
-| Strandly sessions | `GET /api/sessions` — fixed server window (`SESSIONS_WINDOW` = 200 ledger rows → ≤ 200 summaries, no cursor) | renders **50** + "Show N more · M not shown"; filters run on the full set, the window on the result |
+| Strandly sessions | `GET /api/sessions[?cursor=]` — 200 ledger rows (`SESSIONS_WINDOW`) grouped into sessions + `next_cursor`; a session split across pages is merged (`mergeSessionPages`) | renders **50** more each time the list's end scrolls into view (or "Show N more"); filters run on every loaded page; while they match fewer rows than the window, older pages load, at most **5** per step (`MAX_PAGES_PER_STEP`), then "Load older sessions" |
 | Strandly chat | `GET /api/sessions/{id}?limit=50` → newest 50 + `next_cursor` + `history_boundary` | "Load older messages" (button + near-top auto-load, throttled 800 ms, stops after an error) prepends the page before the cursor with the reader's scroll position anchored; pages dedup by server message id; 409 `cursor_expired` → "History changed — reload". Server clamp 1–200; no params = the full transcript |
 | Strandly's take / review card | `GET /api/workproducts?session_id=…&limit=20` (newest-first; handler clamps to 100) | newest draft only |
 | Chat polling | `GET /api/chat?since=<seq>` deltas | never refetches the transcript |
 | Tool rows in chat | — | collapsed preview reads ≤ 2 KB → 96 chars; expanded detail clipped at 32 KB with a size note; rows are `React.memo` |
+| Tool input/result text (server-side) | the dashboard API clips each stored tool input and result at **16 000 chars** (`_TOOL_INPUT_LIMIT` / `_TOOL_RESULT_LIMIT` in `dashboard/api/handler.py`); once a transcript response passes **2.5 MB**, the oldest messages' tool blocks are clipped back to **600** / **1 500** (`_fit_response`). The live stream clips at **16 000** per tool input and per tool result (`_EVENT_CLIP` in `harness/src/strandly/serve/agentcore_app.py`), but a result over about 6 000 chars usually reaches it already shortened by the SDK's context manager to a `[Truncated: …]` preview (not JSON); the stored transcript has it whole. Each clip keeps the start and appends `…` | tool views read the cut JSON (`parseToolObject`) and say "… was clipped before it reached the portal"; the generic row shows the cut text as is |
 
 No virtualization dependency: a 50–300 row window with memoized rows is fine; add one only with a
 measured need.
@@ -180,7 +209,9 @@ CDK: `dataSource`, `apiBase`, Cognito fields) overrides the build-time env
 
 In `mock`, `MockApi` (`src/api/mock.ts`, fixtures in `fixtures.ts`) serves canned sessions, a
 130-message paginated transcript for the fixture sessions, and a streamed canned reply to any chat
-message — so the Strandly tab, windowing and "Load older" all work with no backend. Schedules are
+message — so the Strandly tab, windowing and "Load older" all work with no backend. Mock tool calls
+are mostly whole, unlike live ones (the API clips them; see the limits table); the newest turn's
+long run (`BULKY_TURN`) clips one input and one result the way the API does. Schedules are
 kept in memory. Preview supports daily/weekly presets, rates and one-shots in the job's IANA timezone,
 including DST transitions; the live API validates the full Scheduler expression syntax. Completed
 one-shots stay completed after edits, even when given a future time: save, then explicitly Resume.

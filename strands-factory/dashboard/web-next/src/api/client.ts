@@ -8,7 +8,6 @@
  */
 import type { WorkProduct, WorkProductKind } from "../types/workProduct";
 import type {
-  ChatAttachment,
   ChatLaunch,
   ChatPoll,
   PortalApi,
@@ -24,8 +23,8 @@ import type {
   SessionSnapshot,
   SessionSearchHit,
   SessionSummary,
+  SessionsPage,
   StartChatOptions,
-  TranscriptionJob,
   UploadTicket,
 } from "./types";
 import { getDashboardToken, isDashboardAuthEnabled } from "../auth/dashboardToken";
@@ -168,17 +167,6 @@ export class LiveApi implements PortalApi {
     return presignedPost(ticket, file, onProgress, signal);
   }
 
-  startTranscription(sessionId: string, recording: ChatAttachment): Promise<TranscriptionJob> {
-    return this.req<TranscriptionJob>(`/api/chat/transcribe`, {
-      method: "POST",
-      body: JSON.stringify({ session_id: sessionId, uploadId: recording.uploadId, name: recording.name }),
-    });
-  }
-
-  pollTranscription(sessionId: string, jobId: string): Promise<TranscriptionJob> {
-    return this.req<TranscriptionJob>(`/api/chat/transcribe/${encodeURIComponent(jobId)}${qs({ session_id: sessionId })}`);
-  }
-
   pollChat(taskId: string, sessionId: string, since?: number): Promise<ChatPoll> {
     return this.req<ChatPoll>(`/api/chat${qs({ task_id: taskId, session_id: sessionId, since })}`);
   }
@@ -222,14 +210,11 @@ export class LiveApi implements PortalApi {
     }
   }
 
-  async listSessions(limit?: number): Promise<SessionSummary[]> {
-    // GET /api/sessions serves a fixed recent window grouped into sessions, newest-active-first
-    // (handler.py `_sessions` over SESSIONS_WINDOW = 200 ledger rows; the route takes no `limit`
-    // or cursor, so there is nothing to bound server-side — the response is already ≤200 compact
-    // summaries). `limit` clips client-side; the Sessions page windows what it RENDERS.
-    const res = await this.req<{ sessions: SessionSummary[] }>(`/api/sessions`);
-    const sessions = res.sessions ?? [];
-    return limit ? sessions.slice(0, limit) : sessions;
+  async listSessions(cursor?: string): Promise<SessionsPage> {
+    const res = await this.req<{ sessions: SessionSummary[]; next_cursor?: string | null }>(
+      `/api/sessions${qs({ cursor })}`,
+    );
+    return { sessions: res.sessions ?? [], nextCursor: res.next_cursor ?? null };
   }
 
   async searchSessions(query: string, limit?: number): Promise<SessionSearchHit[]> {

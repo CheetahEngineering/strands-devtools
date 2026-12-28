@@ -44,6 +44,7 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ClipboardEvent,
@@ -74,10 +75,9 @@ import { ApiError, CursorExpiredError } from "../api/errors";
 import { useUser } from "../auth/auth";
 import { relTime } from "../lib/format";
 import { getUserContext } from "../lib/userContext";
-import { attachmentsReady } from "../lib/attachments";
+import { readyToSend } from "../lib/attachments";
 import { useAttachments } from "../lib/useAttachments";
 import { useVoiceInput } from "../lib/useVoiceInput";
-import { withTranscript } from "../lib/voice";
 import { ComposerAttachments, DropOverlay, SentAttachments } from "./Attachments";
 import { VoiceButton, VoiceStatus } from "./Voice";
 import {
@@ -116,6 +116,7 @@ import {
   type ActivityRow,
   type ToolRow,
 } from "./chatView";
+import { toolView } from "./tools/registry";
 import classes from "./AgentChat.module.css";
 
 const POLL_FIRST_MS = 600;
@@ -248,11 +249,9 @@ export const AgentChat = forwardRef<AgentChatHandle, AgentChatProps>(function Ag
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   // Files for the next message: dropped on the chat, picked with the paperclip, or pasted.
   const files = useAttachments(sessionId);
-  // A voice message: the recording attaches like a file, and its transcript fills the input to edit.
-  const voice = useVoiceInput(sessionId, files, (text) => {
-    setInput((draft) => withTranscript(draft, text));
-    textareaRef.current?.focus();
-  });
+  // A voice message: the recording attaches like any file.
+  const voice = useVoiceInput(files);
+  const recording = voice.state.phase === "starting" || voice.state.phase === "recording";
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
@@ -682,13 +681,13 @@ export const AgentChat = forwardRef<AgentChatHandle, AgentChatProps>(function Ag
   // new run streams into this panel once the superseded one has closed.
   function send() {
     const text = input.trim();
-    if (!text || !attachmentsReady(files.pending) || voice.busy) return;
+    if (!readyToSend(text, files.pending) || recording) return;
     setInput("");
     void sendText(text, files.take());
   }
 
   async function sendText(text: string, attachments: ChatAttachment[] = []) {
-    if (!text) return;
+    if (!text && !attachments.length) return;
     setError(null);
     const gen = genRef.current;
     const st = stateRef.current;
@@ -797,7 +796,7 @@ export const AgentChat = forwardRef<AgentChatHandle, AgentChatProps>(function Ag
   }
 
   const fill = layout === "fill";
-  const canSend = input.trim().length > 0 && !launching && attachmentsReady(files.pending) && !voice.busy;
+  const canSend = readyToSend(input, files.pending) && !launching && !recording;
   const uploading = files.pending.some((a) => a.status === "uploading");
 
   // Drag and drop over the whole chat. Enter/leave fire for every child, so count the depth.
@@ -908,7 +907,7 @@ export const AgentChat = forwardRef<AgentChatHandle, AgentChatProps>(function Ag
         className={classes.composer}
         onKeyDown={(e) => {
           // Escape cancels a recording only from the composer, and only when it is recording.
-          if (e.key === "Escape" && voice.recorder.escape()) e.preventDefault();
+          if (e.key === "Escape" && voice.escape()) e.preventDefault();
         }}
       >
         <div className={classes.composerInner}>
@@ -928,12 +927,9 @@ export const AgentChat = forwardRef<AgentChatHandle, AgentChatProps>(function Ag
             </Alert>
           ) : null}
           <VoiceStatus
-            state={voice.recorder.state}
-            stage={voice.stage}
-            notice={voice.notice}
-            onCancel={() => voice.recorder.cancel()}
-            onSkip={() => voice.skip()}
-            onDismiss={() => voice.dismiss()}
+            state={voice.state}
+            onCancel={() => voice.cancel()}
+            onDismiss={() => voice.cancel()}
           />
           <ComposerAttachments items={files.pending} onRemove={(id) => files.remove(id)} />
           <div className={classes.inputRow}>
@@ -960,10 +956,9 @@ export const AgentChat = forwardRef<AgentChatHandle, AgentChatProps>(function Ag
               </ActionIcon>
             </Tooltip>
             <VoiceButton
-              state={voice.recorder.state}
-              transcribing={voice.stage !== "idle"}
+              state={voice.state}
               onStart={() => void voice.start()}
-              onStop={() => voice.recorder.stop()}
+              onStop={() => voice.stop()}
             />
             <Textarea
               ref={textareaRef}
@@ -1008,7 +1003,7 @@ export const AgentChat = forwardRef<AgentChatHandle, AgentChatProps>(function Ag
               onClick={send}
               disabled={!canSend}
               loading={launching}
-              aria-label={voice.busy ? "Send (waiting for the voice message)" : uploading ? "Send (waiting for uploads)" : "Send"}
+              aria-label={recording ? "Send (finish the recording first)" : uploading ? "Send (waiting for uploads)" : "Send"}
             >
               <IconArrowUp size={18} stroke={2.5} />
             </ActionIcon>
@@ -1160,9 +1155,11 @@ function Chevron({ open }: { open: boolean }) {
  * missing result means the run ended before the tool answered (or the result was never kept), not
  * that it is still running — that reads as a dimmed dash.
  */
-function ToolLine({ row, streaming }: { row: ToolRow; streaming: boolean }) {
-  const [open, setOpen] = useState(false);
+export function ToolLine({ row, streaming, defaultOpen = false }: { row: ToolRow; streaming: boolean; defaultOpen?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen);
   const failed = row.result?.status === "error";
+  // A tool with a view (tools/registry.ts) reads as that view; null keeps the generic row.
+  const view = useMemo(() => toolView(row.name, row.input), [row.name, row.input]);
   return (
     <div>
       <UnstyledButton
@@ -1172,7 +1169,7 @@ function ToolLine({ row, streaming }: { row: ToolRow; streaming: boolean }) {
       >
         <Chevron open={open} />
         <span className={classes.toolName}>{row.name}</span>
-        <span className={classes.toolInput}>{open ? "" : previewInput(row.input)}</span>
+        <span className={classes.toolInput}>{open ? "" : view ? view.preview : previewInput(row.input)}</span>
         {row.result ? (
           <span className={`${classes.toolStatus} ${failed ? classes.err : classes.ok}`}>{failed ? "✗" : "✓"}</span>
         ) : streaming ? (
@@ -1183,7 +1180,9 @@ function ToolLine({ row, streaming }: { row: ToolRow; streaming: boolean }) {
           </span>
         )}
       </UnstyledButton>
-      {open ? (
+      {open && view ? (
+        view.detail(row.result)
+      ) : open ? (
         <div className={classes.detail}>
           <span className={classes.detailLabel}>Input</span>
           <pre className={classes.pre}>{clipDetail(row.input) || "(empty)"}</pre>

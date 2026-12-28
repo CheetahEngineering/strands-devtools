@@ -549,6 +549,65 @@ def test_done_event_carries_cache_token_usage():
     }
 
 
+def test_done_event_usage_is_this_invocation_not_the_agents_lifetime():
+    """A session's agent is cached across turns, so its ``EventLoopMetrics.accumulated_usage``
+    keeps growing. Each run's ``done`` usage must be that turn's own, or the ledger rows (summed per
+    session on the dashboard) count every earlier turn again."""
+    from strands.telemetry.metrics import EventLoopMetrics
+
+    from strandly.core.events import classify_all
+
+    metrics = EventLoopMetrics()
+
+    class _Result:
+        stop_reason = "end_turn"
+
+    _Result.metrics = metrics
+    turn = {"inputTokens": 10, "outputTokens": 2, "totalTokens": 112, "cacheReadInputTokens": 100}
+    for _ in range(2):  # two turns on the same (cached) agent
+        metrics.reset_usage_metrics()  # what Agent.stream_async does at the start of each invocation
+        metrics.update_usage(dict(turn))
+
+    assert metrics.accumulated_usage["totalTokens"] == 224  # the agent's lifetime: both turns
+    (ev,) = classify_all({"result": _Result()}, {})
+    assert ev.data["usage"] == {"input": 10, "output": 2, "total": 112, "cacheRead": 100}
+
+
+async def test_a_cached_agents_second_turn_reports_only_its_own_usage():
+    """End to end on a real ``Agent`` reused across turns (as ``serve.cache`` does per session):
+    each turn's ``done`` usage is that turn's model calls only — a tool call's two model calls are
+    both in it, and nothing from the earlier turn is."""
+    from strands import Agent, tool
+
+    from scripted_model import ScriptedModel, text_events, tool_use_events
+    from strandly.core.events import translate
+
+    @tool
+    def lookup(query: str) -> str:
+        """Look something up."""
+        return f"found {query}"
+
+    def priced(events: list[dict], tokens: int) -> list[dict]:
+        usage = {"inputTokens": tokens, "outputTokens": 1, "totalTokens": tokens + 1 + 50,
+                 "cacheReadInputTokens": 50}
+        return [*events, {"metadata": {"usage": usage, "metrics": {"latencyMs": 1}}}]
+
+    model = ScriptedModel(
+        priced(text_events("first"), 100),  # turn 1: one model call
+        priced(tool_use_events("lookup", "t1", '{"query": "x"}'), 7),  # turn 2: tool call...
+        priced(text_events("second"), 3),  # ...then the answer
+    )
+    agent = Agent(model=model, tools=[lookup], callback_handler=None)
+
+    async def done_usage(prompt: str) -> dict:
+        [done] = [ev async for ev in translate(agent.stream_async(prompt)) if ev.kind == "done"]
+        return done.data["usage"]
+
+    assert await done_usage("one") == {"input": 100, "output": 1, "total": 151, "cacheRead": 50}
+    assert await done_usage("two") == {"input": 10, "output": 2, "total": 112, "cacheRead": 100}
+    assert agent.event_loop_metrics.accumulated_usage["inputTokens"] == 110  # the agent's lifetime
+
+
 def test_done_event_without_metrics_has_no_usage():
     from strandly.core.events import classify_all
 
@@ -1138,6 +1197,60 @@ def test_task_store_event_buffer_is_bounded():
     assert events[0]["seq"] == 25  # a poller that fell behind skips the trimmed window
 
 
+def test_task_store_event_buffer_is_bounded_in_size():
+    """Max-size tool events can't grow the buffer (and a catch-up poll) past the size bound; the
+    newest event always stays."""
+    import json
+
+    import strandly.serve.agentcore_app as ac
+    from strandly.serve.agentcore_app import _TaskStore
+
+    store = _TaskStore()
+    store.start("t1")
+    big = "x" * ac._EVENT_CLIP
+    for i in range(400):
+        store.emit("t1", {"kind": "tool_result", "data": {"content": [{"text": big}], "i": i}})
+    events, next_seq = store.events_since("t1", 0)
+    assert len(json.dumps(events)) <= ac._MAX_EVENT_CHARS_PER_TASK + len(events) * 2
+    assert len(events) < 400 and next_seq == 400
+    assert events[-1]["data"]["i"] == 399
+    # Only as many as needed are dropped: one more (older) event would not have fit.
+    one_more = len(json.dumps(events[0])) + sum(len(json.dumps(e)) for e in events)
+    assert one_more > ac._MAX_EVENT_CHARS_PER_TASK
+    assert [e["seq"] for e in events] == list(range(400 - len(events), 400))
+
+    store.start("t2")
+    store.emit("t2", {"kind": "text", "text": "y" * (ac._MAX_EVENT_CHARS_PER_TASK + 1)})
+    assert len(store.events_since("t2", 0)[0]) == 1  # one oversized event is still delivered
+
+
+def test_task_store_event_sizes_stay_in_step_with_mixed_events():
+    """Pinned as numbers; mixed sizes and non-ASCII text, so dropped events and their sizes stay aligned."""
+    import json
+
+    import strandly.serve.agentcore_app as ac
+    from strandly.serve.agentcore_app import _TaskStore
+
+    assert (ac._EVENT_CLIP, ac._MAX_EVENT_CHARS_PER_TASK) == (16_000, 2_500_000)
+    store = _TaskStore()
+    store.start("t1")
+    for i in range(600):
+        text = ("界" if i % 3 else "x") * (50 if i % 7 else ac._EVENT_CLIP)
+        store.emit("t1", {"kind": "tool_result", "data": {"content": [{"text": text}], "i": i}})
+        events, _ = store.events_since("t1", 0)
+        assert store._event_chars["t1"] == sum(len(json.dumps(e)) for e in events)
+        assert store._event_sizes["t1"] == [len(json.dumps(e)) for e in events]
+
+
+def test_live_content_keeps_media_markers_and_skips_empty_text():
+    import strandly.serve.agentcore_app as ac
+
+    big = {"text": "z" * ac._EVENT_CLIP}
+    out = ac._live_content([big, {"text": ""}, {"image": {"format": "png", "source": {"bytes": b"x"}}}])
+    assert out[1:] == [{"text": ""}, {"text": "[image]"}]  # not "…", not "[ima…"
+    assert len(out[0]["text"]) == ac._EVENT_CLIP
+
+
 def test_event_dict_clips_bulky_payloads():
     # Tool inputs and tool_result text blocks are clipped for the live channel; the durable copy
     # (Memory/CloudWatch) keeps the full data.
@@ -1159,7 +1272,20 @@ def test_event_dict_clips_bulky_payloads():
     )
     out2 = ac._event_dict(ev2)
     assert len(out2["data"]["content"][0]["text"]) == ac._EVENT_CLIP
-    assert out2["data"]["content"][1] == {"text": '{"k": 1}'}  # dumped, as the transcript shows it
+    assert out2["data"]["content"][1] == {"text": "…"}  # the clip is for the whole result, not per block
+
+    ev3 = SimpleNamespace(
+        kind="tool_result", text=None, tool="shell", tool_use_id="tu1",
+        data={"status": "success", "content": [{"text": "ok"}, {"json": {"k": 1}}]},
+    )
+    assert ac._event_dict(ev3)["data"]["content"] == [{"text": "ok"}, {"text": '{"k": 1}'}]  # json dumped
+
+    many = SimpleNamespace(
+        kind="tool_result", text=None, tool="shell", tool_use_id="tu1",
+        data={"status": "success", "content": [{"text": "y" * ac._EVENT_CLIP}] * 400},
+    )
+    blocks = ac._event_dict(many)["data"]["content"]
+    assert sum(len(b["text"]) for b in blocks) <= ac._EVENT_CLIP + 1 and len(blocks) == 2
 
 
 def test_event_dict_names_media_blocks_instead_of_sending_their_bytes():
@@ -1237,8 +1363,8 @@ def test_a_tail_cursor_attaches_at_the_live_head_without_the_backlog():
     A client that joins a run already in flight (the dashboard sending a message into a session whose
     run started before the page loaded) has the earlier turns from the durable transcript already.
     Replaying them redrew a finished answer as a new bubble, and a full buffer
-    (``_MAX_EVENTS_PER_TASK`` × ``_EVENT_CLIP``) is megabytes that a Lambda-mediated poll cannot even
-    return. The cursor it hands back must be the live head, so the very next poll is incremental.
+    (up to ``_MAX_EVENT_CHARS_PER_TASK``) is megabytes that a Lambda-mediated poll should not
+    carry on every attach. The cursor it hands back must be the live head, so the very next poll is incremental.
     """
     from strandly.serve.agentcore_app import TAIL_CURSOR, _TaskStore, poll_result
 
@@ -2524,6 +2650,7 @@ async def test_sigterm_marks_an_in_flight_run_failed_and_still_shuts_down(monkey
             fails.append((a, kw))
 
     monkeypatch.setattr(ac, "RunLedger", FakeLedger)
+    monkeypatch.setattr(ac.lifetime, "_terminating", False)  # the handler sets it for good
     release = asyncio.Event()
 
     def fake_run_turn(config, user_input, ctx, **_):
@@ -2548,11 +2675,12 @@ async def test_sigterm_marks_an_in_flight_run_failed_and_still_shuts_down(monkey
         assert kw["session_id"] == "s-sigterm" and kw["prompt"] == "task"
         assert kw["only_if_running"] is True  # never overwrites a run that just finished
         assert shutdowns == [signal.SIGTERM]  # uvicorn's own handler still runs
+        assert ac.lifetime._terminating  # the run's continuation, if any, outlives it
         signal.raise_signal(signal.SIGTERM)
         assert len(fails) == 1  # once per run
         release.set()
-        await _drain_background()
-        assert len(finishes) == 1 and ac._IN_FLIGHT_RUNS == {}
+        await _wait_for(lambda: len(finishes) == 1, what="the run's finish")
+        assert ac._IN_FLIGHT_RUNS == {}
     finally:
         release.set()
         signal.signal(signal.SIGTERM, original)
@@ -2744,3 +2872,84 @@ def test_a_poll_stays_json_after_the_agent_reads_an_attached_image(monkeypatch, 
     assert poll["status"] == "completed"
     result = next(e for e in poll["events"] if e["kind"] == "tool_result")
     assert result["data"]["content"] == [{"text": "[image]"}]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["completed", "failed", "stopped", "superseded"])
+async def test_a_run_that_ends_on_its_own_deletes_its_lifetime_continuation(monkeypatch, ending):
+    pytest.importorskip("bedrock_agentcore")
+    import strandly.serve.agentcore_app as ac
+    from strandly.core.events import HarnessEvent
+
+    monkeypatch.delenv("GITHUB_CONTEXT", raising=False)
+    deleted: list[str] = []
+    swept: list[bool] = []
+
+    async def armed_at_once(config, ctx, armed):
+        armed.append(f"chk-{ctx.event['prompt']}")
+
+    monkeypatch.setattr(ac.lifetime, "watch", armed_at_once)
+    monkeypatch.setattr(ac.lifetime, "disarm", lambda config, job_id: deleted.append(job_id))
+    monkeypatch.setattr(ac.lifetime, "disarm_session", lambda config, ctx, stopped: swept.append(stopped))
+    monkeypatch.setattr(ac.lifetime, "_first_run_claimed", False)
+
+    def fake_run_turn(config, user_input, ctx, *, cancel_signal=None, **_):
+        async def gen():
+            await asyncio.sleep(0)  # the watch starts: a run that ends before it arms nothing
+            if ending == "failed":
+                raise RuntimeError("boom")
+            if user_input == "first" and ending in ("stopped", "superseded"):
+                while not cancel_signal.is_set():  # a threading.Event
+                    await asyncio.sleep(0.01)
+                yield HarnessEvent(kind="done", data={"usage": {}, "stop_reason": "cancelled"})
+                return
+            yield HarnessEvent(kind="done", data={"usage": {}, "stop_reason": "end_turn"})
+
+        return gen()
+
+    monkeypatch.setattr(ac, "run_turn", fake_run_turn)
+    invoke = ac.build_app(Config(values={})).handlers["main"]
+    await invoke({"prompt": "first", "sessionId": "s-lifetime"})
+    await _drain_background()
+    if ending == "stopped":
+        assert (await invoke({"action": "cancel", "sessionId": "s-lifetime"}))["status"] == "cancelled"
+    if ending == "superseded":
+        await invoke({"prompt": "second", "sessionId": "s-lifetime"})
+    want = ["chk-first", "chk-second"] if ending == "superseded" else ["chk-first"]
+    await _wait_for(lambda: sorted(deleted) == want, what=f"deleting {want}, got {deleted}")
+    # The instance's first run, and a Stop, clear a continuation an earlier instance left.
+    assert swept == ([False, True] if ending == "stopped" else [False])
+
+
+@pytest.mark.asyncio
+async def test_a_stop_with_no_run_left_deletes_the_sessions_continuation(monkeypatch):
+    pytest.importorskip("bedrock_agentcore")
+    import strandly.serve.agentcore_app as ac
+
+    swept: list[tuple[str, bool]] = []
+    monkeypatch.setattr(
+        ac.lifetime, "disarm_session", lambda config, ctx, stopped: swept.append((ctx.session_id, stopped))
+    )
+    invoke = ac.build_app(Config(values={})).handlers["main"]
+    assert (await invoke({"action": "cancel", "sessionId": "s-cut-off"}))["status"] == "idle"
+    assert swept == [("s-cut-off", True)]
+
+
+@pytest.mark.asyncio
+async def test_run_turn_says_when_it_transcribes_audio(tmp_path, monkeypatch, text_model):
+    from strands.models import ModelCapabilities, ModelInfo
+
+    from strandly.serve.turn import run_turn
+
+    audio = {"uploadId": "0" * 32, "name": "memo.webm", "size": 1, "contentType": "audio/webm"}
+    ctx = RuntimeContext(cwd=str(tmp_path), event={"attachments": [audio]})
+    use_model(monkeypatch, lambda _model: text_model("ok"))
+    texts = [e.text for e in [e async for e in run_turn(Config(values={}), "hi", ctx)] if e.kind == "status"]
+    assert "Transcribing 1 audio attachment with Amazon Transcribe (up to 3 minutes)…" in texts
+
+    def hears(_model):
+        model = text_model("ok")
+        model.update_config(model_info=ModelInfo(capabilities=ModelCapabilities(accepted_mime_types=("audio/*",))))
+        return model
+
+    use_model(monkeypatch, hears)
+    texts = [e.text for e in [e async for e in run_turn(Config(values={}), "hi", ctx)] if e.kind == "status"]
+    assert not any(t.startswith("Transcribing") for t in texts)
